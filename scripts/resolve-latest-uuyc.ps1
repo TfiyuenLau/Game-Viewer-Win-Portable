@@ -158,14 +158,14 @@ if (-not [string]::IsNullOrWhiteSpace($DownloadTo)) {
 $tag = if ($version) { "v$version" } else { "" }
 
 if ($GitHubOutput -and $env:GITHUB_OUTPUT) {
-    $lines = @(
+    [string[]]$lines = @(
         "version=$version",
         "tag=$tag",
         "download_url=$downloadUrl",
         "filename=$filename",
         "installer_sha256=$sha256"
     )
-    [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, $lines, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]$lines, [System.Text.UTF8Encoding]::new($false))
 }
 
 $result = [pscustomobject]@{
