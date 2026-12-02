@@ -156,14 +156,14 @@ jobs:
           $ErrorActionPreference = $prevEap
 
           $report = if (Test-Path ".\compat-report.md") { Get-Content ".\compat-report.md" -Raw } else { "No report generated." }
-          $body = @"
-Automatic portable build for **GameViewer v$ver** was blocked by the compatibility gate.
-
-- **Official Installer SHA-256**: ``$($env:INSTALLER_SHA)``
-- **Workflow Run**: $($env:RUN_URL)
-
-$report
-"@
+          $body = @(
+            "Automatic portable build for **GameViewer v$ver** was blocked by the compatibility gate.",
+            "",
+            "- **Official Installer SHA-256**: ``$($env:INSTALLER_SHA)``",
+            "- **Workflow Run**: $($env:RUN_URL)",
+            "",
+            $report
+          ) -join "`n"
           $bodyFile = Join-Path $env:RUNNER_TEMP "issue-body.md"
           [System.IO.File]::WriteAllText($bodyFile, $body, [System.Text.UTF8Encoding]::new($false))
 
@@ -222,23 +222,23 @@ $report
           ZIP_SHA: ${{ steps.build.outputs.zip_sha256 }}
           INST_SHA: ${{ steps.download.outputs.installer_sha256 }}
         run: |
-          $notes = @"
-## Netease UU Remote (GameViewer) Portable ``$($env:TAG)``
-
-Zero-Admin, zero-UAC, **unmodified-binary** portable ZIP built automatically from the official NetEase installer.
-
-### Verification & Checksums
-- **Upstream Version**: ``$($env:VER)``
-- **Official Installer SHA-256** (NetEase Authenticode Verified): ``$($env:INST_SHA)``
-- **Portable ZIP** (``$($env:ZIP_NAME)``):
-  - **SHA-256**: ``$($env:ZIP_SHA)``
-- **Checks Passed**: Compatibility gate (7/7 invariants) + Windows E2E smoke test (Unicode/space path, live IPC, Data\ redirection, zero residual processes).
-
-### Quick Start
-1. Download and extract ``$($env:ZIP_NAME)`` to any writable directory.
-2. Double-click ``GameViewerPortable.exe`` (no Administrator privileges required).
-3. All data stays in ``.\Data\``, ``.\config\``, and ``.\log\``.
-"@
+          $notes = @(
+            "## Netease UU Remote (GameViewer) Portable ``$($env:TAG)``",
+            "",
+            "Zero-Admin, zero-UAC, **unmodified-binary** portable ZIP built automatically from the official NetEase installer.",
+            "",
+            "### Verification & Checksums",
+            "- **Upstream Version**: ``$($env:VER)``",
+            "- **Official Installer SHA-256** (NetEase Authenticode Verified): ``$($env:INST_SHA)``",
+            "- **Portable ZIP** (``$($env:ZIP_NAME)``):",
+            "  - **SHA-256**: ``$($env:ZIP_SHA)``",
+            "- **Checks Passed**: Compatibility gate (7/7 invariants) + Windows E2E smoke test (Unicode/space path, live IPC, Data\ redirection, zero residual processes).",
+            "",
+            "### Quick Start",
+            "1. Download and extract ``$($env:ZIP_NAME)`` to any writable directory.",
+            "2. Double-click ``GameViewerPortable.exe`` (no Administrator privileges required).",
+            "3. All data stays in ``.\Data\``, ``.\config\``, and ``.\log\``."
+          ) -join "`n"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           [System.IO.File]::WriteAllText($notesFile, $notes, [System.Text.UTF8Encoding]::new($false))
 
