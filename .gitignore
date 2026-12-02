@@ -1,0 +1,19 @@
+# Official installers & downloaded binaries (fetched at build time)
+uuyc_*.exe
+uuyc-*.exe
+UURemote_Setup_*.exe
+runner_installer.exe
+
+# Build outputs, staging, and local reverse-engineering artifacts
+dist/
+work/
+.agents/
+
+# Temporary / generated files
+*.zip
+*.log
+*.res
+*.obj
+*.o
+compat-report.*
+SHA256SUMS.txt

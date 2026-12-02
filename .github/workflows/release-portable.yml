@@ -1,0 +1,260 @@
+name: Build and Release Portable GameViewer
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      installer_url:
+        description: 'Optional custom official uuyc/UURemote_Setup installer URL'
+        required: false
+        default: ''
+        type: string
+      force_rebuild:
+        description: 'Rebuild and overwrite release assets even if tag already exists'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Build and run smoke test without publishing a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: release-portable
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      download_url: ${{ steps.resolve.outputs.download_url }}
+      should_build: ${{ steps.decide.outputs.should_build }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve latest official NetEase UU Remote installer
+        id: resolve
+        shell: pwsh
+        env:
+          INPUT_URL: ${{ inputs.installer_url }}
+        run: |
+          $argsList = @("-GitHubOutput")
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_URL)) {
+            $argsList += @("-OverrideUrl", $env:INPUT_URL)
+          }
+          $json = & .\scripts\resolve-latest-uuyc.ps1 @argsList
+          Write-Host "Resolved: $json"
+
+      - name: Decide whether build is needed
+        id: decide
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          INPUT_URL: ${{ inputs.installer_url }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $releaseExists = $false
+          if (-not [string]::IsNullOrWhiteSpace($env:TAG)) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & gh release view $env:TAG *> $null
+            $releaseExists = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = $prevEap
+          }
+          $shouldBuild = (-not $releaseExists) -or
+                         ($env:FORCE_REBUILD -eq "true") -or
+                         ($env:DRY_RUN -eq "true") -or
+                         (-not [string]::IsNullOrWhiteSpace($env:INPUT_URL))
+          $val = if ($shouldBuild) { "true" } else { "false" }
+          Write-Host "Release '$($env:TAG)' exists=$releaseExists -> should_build=$val"
+          "should_build=$val" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+  build-and-release:
+    needs: check-version
+    if: needs.check-version.outputs.should_build == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache llvm-mingw toolchain
+        id: cache-mingw
+        uses: actions/cache@v4
+        with:
+          path: C:\llvm-mingw
+          key: llvm-mingw-20261117-ucrt-x86_64
+
+      - name: Setup llvm-mingw (ucrt-x86_64)
+        shell: pwsh
+        run: |
+          $root = "C:\llvm-mingw"
+          $gccHit = Get-ChildItem -Path $root -Recurse -File -Filter "gcc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $gccHit) {
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            $zipPath = Join-Path $env:RUNNER_TEMP "llvm-mingw.zip"
+            $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-x86_64.zip"
+            Write-Host "Downloading $url..."
+            curl.exe -fSL --retry 3 -o $zipPath $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download llvm-mingw ($LASTEXITCODE)" }
+            $sz = Get-Command "7z.exe" -ErrorAction SilentlyContinue
+            $szPath = if ($sz) { $sz.Source } elseif (Test-Path "C:\Program Files\7-Zip\7z.exe") { "C:\Program Files\7-Zip\7z.exe" } else { "" }
+            if ($szPath) {
+              & $szPath x -y "-o$root" $zipPath | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "Failed to extract llvm-mingw ($LASTEXITCODE)" }
+            } else {
+              Expand-Archive -Path $zipPath -DestinationPath $root -Force
+            }
+            Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+            $gccHit = Get-ChildItem -Path $root -Recurse -File -Filter "gcc.exe" | Select-Object -First 1
+          }
+          if (-not $gccHit) { throw "gcc.exe not found under $root" }
+          Write-Host "Using llvm-mingw bin: $($gccHit.DirectoryName)"
+          $gccHit.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Download and Authenticode-verify official installer
+        id: download
+        shell: pwsh
+        env:
+          DOWNLOAD_URL: ${{ needs.check-version.outputs.download_url }}
+        run: |
+          $json = & .\scripts\resolve-latest-uuyc.ps1 -OverrideUrl $env:DOWNLOAD_URL -DownloadTo ".\runner_installer.exe" -GitHubOutput
+          Write-Host "Downloaded: $json"
+
+      - name: Run strict upstream compatibility gate
+        id: compat
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          & .\scripts\check-compatibility.ps1 -InstallerPath ".\runner_installer.exe" -ReportPath ".\compat-report.md"
+
+      - name: Open diagnostic issue if compatibility gate failed
+        if: steps.compat.outcome == 'failure'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.download.outputs.version }}
+          INSTALLER_SHA: ${{ steps.download.outputs.installer_sha256 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $ver = if ($env:VERSION) { $env:VERSION } else { "unknown" }
+          $title = "[Upstream Breaking Change] GameViewer v$ver compatibility gate failed"
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          & gh label create "upstream-breaking-change" --color "B60205" --description "Upstream GameViewer update broke portable invariants" --force *> $null
+          $existingJson = & gh issue list --state open --label "upstream-breaking-change" --search $ver --json number,title
+          $ErrorActionPreference = $prevEap
+
+          $report = if (Test-Path ".\compat-report.md") { Get-Content ".\compat-report.md" -Raw } else { "No report generated." }
+          $body = @"
+Automatic portable build for **GameViewer v$ver** was blocked by the compatibility gate.
+
+- **Official Installer SHA-256**: ``$($env:INSTALLER_SHA)``
+- **Workflow Run**: $($env:RUN_URL)
+
+$report
+"@
+          $bodyFile = Join-Path $env:RUNNER_TEMP "issue-body.md"
+          [System.IO.File]::WriteAllText($bodyFile, $body, [System.Text.UTF8Encoding]::new($false))
+
+          $existing = @()
+          if ($existingJson) { $existing = @($existingJson | ConvertFrom-Json) }
+          $match = $existing | Where-Object { $_.title -eq $title } | Select-Object -First 1
+          if ($match) {
+            & gh issue comment $match.number --body-file $bodyFile
+          } else {
+            & gh issue create --title $title --label "upstream-breaking-change" --body-file $bodyFile
+          }
+          exit 1
+
+      - name: Build portable ZIP package
+        id: build
+        shell: pwsh
+        run: |
+          & .\scripts\build-portable.ps1 -InstallerPath ".\runner_installer.exe" -OutputDir ".\dist" -SkipCompatCheck -WriteChecksum
+          $zip = Get-ChildItem -Path ".\dist" -File -Filter "GameViewer-Portable-*.zip" | Select-Object -First 1
+          if (-not $zip) { throw "Built ZIP not found in .\dist" }
+          $ver = if ($zip.Name -match '^GameViewer-Portable-(.+)\.zip$') { $Matches[1] } else { "unknown" }
+          $zipSha = (Get-FileHash -Path $zip.FullName -Algorithm SHA256).Hash
+          @(
+            "zip_path=$($zip.FullName)",
+            "zip_name=$($zip.Name)",
+            "zip_sha256=$zipSha",
+            "actual_version=$ver",
+            "actual_tag=v$ver"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run end-to-end portable smoke test
+        shell: pwsh
+        env:
+          ZIP_PATH: ${{ steps.build.outputs.zip_path }}
+        run: |
+          & .\scripts\smoke-test-portable.ps1 -ZipPath $env:ZIP_PATH -WaitSeconds 15
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gameviewer-portable-${{ steps.build.outputs.actual_version }}
+          path: |
+            dist\GameViewer-Portable-*.zip
+            dist\SHA256SUMS.txt
+            compat-report.md
+
+      - name: Publish GitHub Release
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.actual_tag }}
+          VER: ${{ steps.build.outputs.actual_version }}
+          ZIP_PATH: ${{ steps.build.outputs.zip_path }}
+          ZIP_NAME: ${{ steps.build.outputs.zip_name }}
+          ZIP_SHA: ${{ steps.build.outputs.zip_sha256 }}
+          INST_SHA: ${{ steps.download.outputs.installer_sha256 }}
+        run: |
+          $notes = @"
+## Netease UU Remote (GameViewer) Portable ``$($env:TAG)``
+
+Zero-Admin, zero-UAC, **unmodified-binary** portable ZIP built automatically from the official NetEase installer.
+
+### Verification & Checksums
+- **Upstream Version**: ``$($env:VER)``
+- **Official Installer SHA-256** (NetEase Authenticode Verified): ``$($env:INST_SHA)``
+- **Portable ZIP** (``$($env:ZIP_NAME)``):
+  - **SHA-256**: ``$($env:ZIP_SHA)``
+- **Checks Passed**: Compatibility gate (7/7 invariants) + Windows E2E smoke test (Unicode/space path, live IPC, Data\ redirection, zero residual processes).
+
+### Quick Start
+1. Download and extract ``$($env:ZIP_NAME)`` to any writable directory.
+2. Double-click ``GameViewerPortable.exe`` (no Administrator privileges required).
+3. All data stays in ``.\Data\``, ``.\config\``, and ``.\log\``.
+"@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          [System.IO.File]::WriteAllText($notesFile, $notes, [System.Text.UTF8Encoding]::new($false))
+
+          $sumPath = ".\dist\SHA256SUMS.txt"
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          & gh release view $env:TAG *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($exists) {
+            & gh release upload $env:TAG $env:ZIP_PATH $sumPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+            & gh release edit $env:TAG --title "GameViewer Portable $($env:TAG)" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+          } else {
+            & gh release create $env:TAG $env:ZIP_PATH $sumPath --title "GameViewer Portable $($env:TAG)" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
