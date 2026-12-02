@@ -70,6 +70,7 @@ jobs:
             $ErrorActionPreference = "Continue"
             & gh release view $env:TAG *> $null
             $releaseExists = ($LASTEXITCODE -eq 0)
+            $global:LASTEXITCODE = 0
             $ErrorActionPreference = $prevEap
           }
           $shouldBuild = (-not $releaseExists) -or
@@ -247,6 +248,7 @@ jobs:
           $ErrorActionPreference = "Continue"
           & gh release view $env:TAG *> $null
           $exists = ($LASTEXITCODE -eq 0)
+          $global:LASTEXITCODE = 0
           $ErrorActionPreference = $prevEap
 
           if ($exists) {
