@@ -47,11 +47,11 @@ jobs:
         env:
           INPUT_URL: ${{ inputs.installer_url }}
         run: |
-          $argsList = @("-GitHubOutput")
+          $params = @{ GitHubOutput = $true }
           if (-not [string]::IsNullOrWhiteSpace($env:INPUT_URL)) {
-            $argsList += @("-OverrideUrl", $env:INPUT_URL)
+            $params["OverrideUrl"] = $env:INPUT_URL
           }
-          $json = & .\scripts\resolve-latest-uuyc.ps1 @argsList
+          $json = & .\scripts\resolve-latest-uuyc.ps1 @params
           Write-Host "Resolved: $json"
 
       - name: Decide whether build is needed
