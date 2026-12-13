@@ -35,7 +35,6 @@ jobs:
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
-      download_url: ${{ steps.resolve.outputs.download_url }}
       should_build: ${{ steps.decide.outputs.should_build }}
     steps:
       - name: Checkout repository
@@ -127,9 +126,19 @@ jobs:
         id: download
         shell: pwsh
         env:
-          DOWNLOAD_URL: ${{ needs.check-version.outputs.download_url }}
+          INPUT_URL: ${{ inputs.installer_url }}
+          EXPECTED_VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          $json = & .\scripts\resolve-latest-uuyc.ps1 -OverrideUrl $env:DOWNLOAD_URL -DownloadTo ".\runner_installer.exe" -GitHubOutput
+          # Obtain a fresh CDN URL on this runner; custom installer URLs stay pinned.
+          $params = @{
+            DownloadTo      = ".\runner_installer.exe"
+            GitHubOutput    = $true
+            ExpectedVersion = $env:EXPECTED_VERSION
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_URL)) {
+            $params["OverrideUrl"] = $env:INPUT_URL
+          }
+          $json = & .\scripts\resolve-latest-uuyc.ps1 @params
           Write-Host "Downloaded: $json"
 
       - name: Run strict upstream compatibility gate

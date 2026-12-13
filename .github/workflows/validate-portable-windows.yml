@@ -1,0 +1,77 @@
+name: Validate portable ZIP on Windows (no release)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+permissions:
+  contents: read
+env:
+  POWERSHELL_TELEMETRY_OPTOUT: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  EXPECTED_VERSION: '4.51.0.7252'
+jobs:
+  validate:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/fix-installer-download-retry'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run download retry regression tests
+        run: python tests/test_installer_download.py
+      - name: Set up the same llvm-mingw toolchain as release CI
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'llvm-mingw'
+          $archive = Join-Path $env:RUNNER_TEMP 'llvm-mingw.zip'
+          $url = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-x86_64.zip'
+          curl.exe -fsSL --retry 3 --retry-all-errors --max-time 180 -o $archive -- $url
+          if ($LASTEXITCODE -ne 0) { throw "Toolchain download failed: $LASTEXITCODE" }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $gcc = Get-ChildItem -Path $root -Recurse -File -Filter 'gcc.exe' | Select-Object -First 1
+          if (-not $gcc) { throw 'gcc.exe not found' }
+          $gcc.DirectoryName >> $env:GITHUB_PATH
+      - name: Download signed installer and build ZIP without publishing
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'verified-upstream.exe'
+          $meta = & .\scripts\resolve-latest-uuyc.ps1 -DownloadTo $installer -ExpectedVersion $env:EXPECTED_VERSION | ConvertFrom-Json
+          Write-Host "Verified upstream installer version $($meta.version)"
+          & .\scripts\build-portable.ps1 -InstallerPath $installer -OutputDir .\dist -WriteChecksum
+          $zip = Join-Path $PWD "dist\GameViewer-Portable-$env:EXPECTED_VERSION.zip"
+          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw 'Expected versioned ZIP was not built' }
+          Get-Content -LiteralPath .\dist\SHA256SUMS.txt
+      - name: Launch and exit the portable app without outbound app traffic
+        run: |
+          $zip = Join-Path $PWD "dist\GameViewer-Portable-$env:EXPECTED_VERSION.zip"
+          $scope = Join-Path $env:RUNNER_TEMP ('gv-isolated-' + [Guid]::NewGuid().ToString('N'))
+          $target = Join-Path $scope '测试 便携版'
+          $copy = Join-Path $env:RUNNER_TEMP 'smoke-test-offline.ps1'
+          $original = Get-Content -Raw -LiteralPath .\scripts\smoke-test-portable.ps1
+          $old = '$SmokeBase = Join-Path ([System.IO.Path]::GetTempPath()) ("gv-smoke-" + [Guid]::NewGuid().ToString("N"))'
+          if (-not $original.Contains($old)) { throw 'Cannot pin smoke-test extraction directory' }
+          $env:GV_VALIDATION_SMOKE_PATH = $scope
+          $original.Replace($old, '$SmokeBase = $env:GV_VALIDATION_SMOKE_PATH') | Set-Content -LiteralPath $copy -Encoding utf8
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          $group = 'GameViewer validation ' + [Guid]::NewGuid().ToString('N')
+          try {
+            if (Get-NetFirewallProfile | Where-Object { $_.Enabled -ne 'True' }) {
+              throw 'Runner firewall not active; refusing online launch'
+            }
+            foreach ($entry in $archive.Entries) {
+              if ($entry.FullName -notmatch '(?i)\.exe$') { continue }
+              $path = [IO.Path]::GetFullPath((Join-Path $target $entry.FullName))
+              if (-not $path.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Unexpected ZIP entry path'
+              }
+              New-NetFirewallRule -DisplayName 'Block validation app outbound' -Group $group -Direction Outbound -Action Block -Program $path -Profile Any -ErrorAction Stop | Out-Null
+            }
+            & $copy -ZipPath $zip -WaitSeconds 15
+          } finally {
+            $archive.Dispose()
+            Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          }

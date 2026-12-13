@@ -16,6 +16,9 @@
 .PARAMETER DownloadTo
     Optional destination file path to download the installer to.
 
+.PARAMETER ExpectedVersion
+    Reject a feed or override URL that no longer matches the version selected for this build.
+
 .PARAMETER GitHubOutput
     If set and $env:GITHUB_OUTPUT is defined, writes outputs (version, tag, download_url, filename, installer_sha256).
 
@@ -28,7 +31,8 @@ param(
     [string]$OverrideUrl = "",
     [string]$DownloadTo = "",
     [switch]$GitHubOutput,
-    [switch]$SkipSignatureCheck
+    [switch]$SkipSignatureCheck,
+    [string]$ExpectedVersion = ""
 )
 
 Set-StrictMode -Version Latest
@@ -96,12 +100,15 @@ function Parse-FilenameFromUrl([string]$Url) {
 }
 
 $downloadUrl = $OverrideUrl.Trim()
-if ([string]::IsNullOrWhiteSpace($downloadUrl)) {
+$fromFeed = [string]::IsNullOrWhiteSpace($downloadUrl)
+if ($fromFeed) {
     $downloadUrl = Resolve-RedirectLocation -Url $FeedUrl
 }
 
 $version = Parse-VersionFromUrl -Url $downloadUrl
-$filename = Parse-FilenameFromUrl -Url $downloadUrl
+if ($ExpectedVersion -and $version -ne $ExpectedVersion) {
+    throw "Installer version changed: expected '$ExpectedVersion', got '$version'. Re-run version detection."
+}
 $sha256 = ""
 
 if (-not [string]::IsNullOrWhiteSpace($DownloadTo)) {
@@ -110,51 +117,79 @@ if (-not [string]::IsNullOrWhiteSpace($DownloadTo)) {
         $destFull = Join-Path (Get-Location).Path $destFull
     }
     $destParent = Split-Path -Parent $destFull
-    if ($destParent -and -not (Test-Path $destParent)) {
+    if ($destParent -and -not (Test-Path -LiteralPath $destParent)) {
         New-Item -ItemType Directory -Force -Path $destParent | Out-Null
     }
 
-    $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
-    if ($curl) {
-        & $curl.Source -fSL --retry 3 --retry-delay 2 --connect-timeout 20 -o $destFull $downloadUrl
-        if ($LASTEXITCODE -ne 0) {
-            throw "curl.exe download failed with exit code $LASTEXITCODE"
-        }
-    } else {
-        $prevProg = $ProgressPreference
-        $ProgressPreference = "SilentlyContinue"
-        try {
-            Invoke-WebRequest -Uri $downloadUrl -OutFile $destFull -UseBasicParsing
-        } finally {
-            $ProgressPreference = $prevProg
-        }
-    }
+    # Keep the old destination intact until a complete, verified file is ready.
+    # Use an .exe extension so Authenticode can select the correct file handler.
+    $tempPath = Join-Path $destParent ("uuyc-{0}.part.exe" -f [guid]::NewGuid())
+    try {
+        $curl = Get-Command "curl.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($curl) {
+            # --retry handles transient HTTP errors but not CURLE_PARTIAL_FILE (18).
+            $PSNativeCommandUseErrorActionPreference = $false  # Inspect curl exit codes ourselves.
+            $maxAttempts = 3
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+                & $curl.Source -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 -o $tempPath -- $downloadUrl
+                $code = $LASTEXITCODE
+                if ($code -eq 0) { break }
+                if ($code -ne 18 -or $attempt -eq $maxAttempts) {
+                    throw "curl.exe download failed with exit code $code (attempt $attempt/$maxAttempts)"
+                }
 
-    if (-not (Test-Path $destFull)) {
-        throw "Downloaded installer missing at $destFull"
-    }
-
-    $sha256 = (Get-FileHash -Path $destFull -Algorithm SHA256).Hash
-
-    if (-not $SkipSignatureCheck) {
-        $sig = Get-AuthenticodeSignature -FilePath $destFull
-        if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "NetEase") {
-            throw "Downloaded installer failed NetEase Authenticode check (Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject))"
+                [System.IO.File]::Delete($tempPath)
+                Write-Warning "Incomplete installer (curl 18, attempt $attempt/$maxAttempts). Retrying from byte zero."
+                Start-Sleep -Seconds (2 * $attempt)
+                # Refresh expiring CDN URLs, but never switch versions or replace a manual URL.
+                if ($fromFeed -and $version) {
+                    $downloadUrl = Resolve-RedirectLocation -Url $FeedUrl
+                    $nextVersion = Parse-VersionFromUrl -Url $downloadUrl
+                    if ($nextVersion -ne $version) {
+                        throw "Installer version changed: expected '$version', got '$nextVersion'. Re-run version detection."
+                    }
+                }
+            }
+        } else {
+            $prevProg = $ProgressPreference
+            $ProgressPreference = "SilentlyContinue"
+            try {
+                Invoke-WebRequest -Uri $downloadUrl -OutFile $tempPath -UseBasicParsing
+            } finally {
+                $ProgressPreference = $prevProg
+            }
         }
-    }
 
-    if ([string]::IsNullOrWhiteSpace($version)) {
-        $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($destFull)
-        $cand = ($fvi.ProductVersion -replace '[,\s]+', '.').Trim('.')
-        if (-not $cand -or $cand -eq "0.0.0.0") {
-            $cand = ($fvi.FileVersion -replace '[,\s]+', '.').Trim('.')
+        if (-not (Test-Path -LiteralPath $tempPath -PathType Leaf) -or (Get-Item -LiteralPath $tempPath).Length -eq 0) {
+            throw "Downloaded installer missing or empty."
         }
-        if ($cand -and $cand -ne "0.0.0.0") {
-            $version = $cand
+
+        $sha256 = (Get-FileHash -LiteralPath $tempPath -Algorithm SHA256).Hash
+
+        if (-not $SkipSignatureCheck) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $tempPath
+            if ($sig.Status -ne "Valid" -or -not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch "NetEase") {
+                throw "Downloaded installer failed NetEase Authenticode check (Status=$($sig.Status))"
+            }
         }
+
+        if ([string]::IsNullOrWhiteSpace($version)) {
+            $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($tempPath)
+            $cand = ($fvi.ProductVersion -replace '[,\s]+', '.').Trim('.')
+            if (-not $cand -or $cand -eq "0.0.0.0") {
+                $cand = ($fvi.FileVersion -replace '[,\s]+', '.').Trim('.')
+            }
+            if ($cand -and $cand -ne "0.0.0.0") {
+                $version = $cand
+            }
+        }
+        Move-Item -LiteralPath $tempPath -Destination $destFull -Force
+    } finally {
+        [System.IO.File]::Delete($tempPath)
     }
 }
 
+$filename = Parse-FilenameFromUrl -Url $downloadUrl
 $tag = if ($version) { "v$version" } else { "" }
 
 if ($GitHubOutput -and $env:GITHUB_OUTPUT) {
