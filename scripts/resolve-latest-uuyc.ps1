@@ -13,6 +13,10 @@
 .PARAMETER OverrideUrl
     Optional explicit installer URL (bypasses FeedUrl redirect lookup).
 
+.PARAMETER ResolvedUrl
+    Previously resolved official CDN URL. Skip the initial feed lookup but allow same-version refreshes on partial downloads.
+    Mutually exclusive with OverrideUrl.
+
 .PARAMETER DownloadTo
     Optional destination file path to download the installer to.
 
@@ -32,7 +36,8 @@ param(
     [string]$DownloadTo = "",
     [switch]$GitHubOutput,
     [switch]$SkipSignatureCheck,
-    [string]$ExpectedVersion = ""
+    [string]$ExpectedVersion = "",
+    [string]$ResolvedUrl = ""
 )
 
 Set-StrictMode -Version Latest
@@ -99,13 +104,17 @@ function Parse-FilenameFromUrl([string]$Url) {
     return "uuyc_installer.exe"
 }
 
-$downloadUrl = $OverrideUrl.Trim()
-$fromFeed = [string]::IsNullOrWhiteSpace($downloadUrl)
-if ($fromFeed) {
+if ($OverrideUrl.Trim() -and $ResolvedUrl.Trim()) {
+    throw "OverrideUrl and ResolvedUrl are mutually exclusive."
+}
+$fromFeed = [string]::IsNullOrWhiteSpace($OverrideUrl)
+$downloadUrl = if ($fromFeed) { $ResolvedUrl.Trim() } else { $OverrideUrl.Trim() }
+if ($fromFeed -and -not $downloadUrl) {
     $downloadUrl = Resolve-RedirectLocation -Url $FeedUrl
 }
 
 $version = Parse-VersionFromUrl -Url $downloadUrl
+if ($fromFeed -and -not $version) { throw "Official feed URL contains no recognizable version." }
 if ($ExpectedVersion -and $version -ne $ExpectedVersion) {
     throw "Installer version changed: expected '$ExpectedVersion', got '$version'. Re-run version detection."
 }
@@ -143,10 +152,12 @@ if (-not [string]::IsNullOrWhiteSpace($DownloadTo)) {
                 Start-Sleep -Seconds (2 * $attempt)
                 # Refresh expiring CDN URLs, but never switch versions or replace a manual URL.
                 if ($fromFeed -and $version) {
-                    $downloadUrl = Resolve-RedirectLocation -Url $FeedUrl
-                    $nextVersion = Parse-VersionFromUrl -Url $downloadUrl
-                    if ($nextVersion -ne $version) {
-                        throw "Installer version changed: expected '$version', got '$nextVersion'. Re-run version detection."
+                    $nextUrl = Resolve-RedirectLocation -Url $FeedUrl
+                    $nextVersion = Parse-VersionFromUrl -Url $nextUrl
+                    if ($nextVersion -eq $version) {
+                        $downloadUrl = $nextUrl
+                    } else {
+                        Write-Warning "Feed now offers '$nextVersion'; keeping selected version '$version' and retrying the original URL."
                     }
                 }
             }
