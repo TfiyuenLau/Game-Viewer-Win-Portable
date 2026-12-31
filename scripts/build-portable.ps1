@@ -21,6 +21,9 @@
 .PARAMETER SkipCompatCheck
     Skip running scripts\check-compatibility.ps1 against the unpacked payload before compiling.
 
+.PARAMETER ExpectedVersion
+    If specified, require the extracted GameViewer.exe version to match the selected installer version.
+
 .PARAMETER WriteChecksum
     Write SHA256SUMS.txt alongside the output ZIP in -OutputDir.
 #>
@@ -30,7 +33,8 @@ param(
     [string]$OutputDir,
     [switch]$KeepStaging,
     [switch]$SkipCompatCheck,
-    [switch]$WriteChecksum
+    [switch]$WriteChecksum,
+    [string]$ExpectedVersion = ""
 )
 
 Set-StrictMode -Version Latest
@@ -121,6 +125,9 @@ try {
     }
     if (-not $Version) {
         $Version = "unknown"
+    }
+    if ($ExpectedVersion -and $Version -ne $ExpectedVersion) {
+        throw "Payload version mismatch: selected '$ExpectedVersion', extracted '$Version'."
     }
     Write-Host "[3/7] Detected GameViewer version: $Version (payload: $PayloadDir)" -ForegroundColor Cyan
 

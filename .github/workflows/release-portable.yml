@@ -30,15 +30,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check-version:
+  build-and-release:
     runs-on: windows-latest
-    outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      tag: ${{ steps.resolve.outputs.tag }}
-      should_build: ${{ steps.decide.outputs.should_build }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Run installer transport regression tests
+        if: inputs.dry_run
+        shell: pwsh
+        run: python tests/test_installer_download.py
 
       - name: Resolve latest official NetEase UU Remote installer
         id: resolve
@@ -80,15 +81,33 @@ jobs:
           Write-Host "Release '$($env:TAG)' exists=$releaseExists -> should_build=$val"
           "should_build=$val" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-  build-and-release:
-    needs: check-version
-    if: needs.check-version.outputs.should_build == 'true'
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Download and Authenticode-verify official installer
+        if: steps.decide.outputs.should_build == 'true'
+        id: download
+        shell: pwsh
+        env:
+          INPUT_URL: ${{ inputs.installer_url }}
+          RESOLVED_URL: ${{ steps.resolve.outputs.download_url }}
+          EXPECTED_VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          # Use the exact URL selected on this runner. Refresh only on a partial download,
+          # and only for the same version; custom installer URLs stay pinned.
+          $params = @{
+            DownloadTo      = ".\runner_installer.exe"
+            GitHubOutput    = $true
+            ExpectedVersion = $env:EXPECTED_VERSION
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_URL)) {
+            $params["OverrideUrl"] = $env:INPUT_URL
+          } else {
+            if (-not $env:RESOLVED_URL -or -not $env:EXPECTED_VERSION) { throw "Missing resolved feed candidate." }
+            $params["ResolvedUrl"] = $env:RESOLVED_URL
+          }
+          $json = & .\scripts\resolve-latest-uuyc.ps1 @params
+          Write-Host "Downloaded: $json"
 
       - name: Cache llvm-mingw toolchain
+        if: steps.decide.outputs.should_build == 'true'
         id: cache-mingw
         uses: actions/cache@v4
         with:
@@ -96,6 +115,7 @@ jobs:
           key: llvm-mingw-20261117-ucrt-x86_64
 
       - name: Setup llvm-mingw (ucrt-x86_64)
+        if: steps.decide.outputs.should_build == 'true'
         shell: pwsh
         run: |
           $root = "C:\llvm-mingw"
@@ -122,26 +142,8 @@ jobs:
           Write-Host "Using llvm-mingw bin: $($gccHit.DirectoryName)"
           $gccHit.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Download and Authenticode-verify official installer
-        id: download
-        shell: pwsh
-        env:
-          INPUT_URL: ${{ inputs.installer_url }}
-          EXPECTED_VERSION: ${{ needs.check-version.outputs.version }}
-        run: |
-          # Obtain a fresh CDN URL on this runner; custom installer URLs stay pinned.
-          $params = @{
-            DownloadTo      = ".\runner_installer.exe"
-            GitHubOutput    = $true
-            ExpectedVersion = $env:EXPECTED_VERSION
-          }
-          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_URL)) {
-            $params["OverrideUrl"] = $env:INPUT_URL
-          }
-          $json = & .\scripts\resolve-latest-uuyc.ps1 @params
-          Write-Host "Downloaded: $json"
-
       - name: Run strict upstream compatibility gate
+        if: steps.decide.outputs.should_build == 'true'
         id: compat
         continue-on-error: true
         shell: pwsh
@@ -149,7 +151,7 @@ jobs:
           & .\scripts\check-compatibility.ps1 -InstallerPath ".\runner_installer.exe" -ReportPath ".\compat-report.md"
 
       - name: Open diagnostic issue if compatibility gate failed
-        if: steps.compat.outcome == 'failure'
+        if: steps.compat.outcome == 'failure' && !inputs.dry_run
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -187,11 +189,19 @@ jobs:
           }
           exit 1
 
+      - name: Fail if compatibility gate failed
+        if: steps.compat.outcome == 'failure'
+        shell: pwsh
+        run: throw "Upstream compatibility gate failed; portable build blocked."
+
       - name: Build portable ZIP package
+        if: steps.decide.outputs.should_build == 'true'
         id: build
         shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ steps.download.outputs.version }}
         run: |
-          & .\scripts\build-portable.ps1 -InstallerPath ".\runner_installer.exe" -OutputDir ".\dist" -SkipCompatCheck -WriteChecksum
+          & .\scripts\build-portable.ps1 -InstallerPath ".\runner_installer.exe" -OutputDir ".\dist" -SkipCompatCheck -WriteChecksum -ExpectedVersion $env:EXPECTED_VERSION
           $zip = Get-ChildItem -Path ".\dist" -File -Filter "GameViewer-Portable-*.zip" | Select-Object -First 1
           if (-not $zip) { throw "Built ZIP not found in .\dist" }
           $ver = if ($zip.Name -match '^GameViewer-Portable-(.+)\.zip$') { $Matches[1] } else { "unknown" }
@@ -205,6 +215,7 @@ jobs:
           ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Run end-to-end portable smoke test
+        if: steps.decide.outputs.should_build == 'true'
         shell: pwsh
         env:
           ZIP_PATH: ${{ steps.build.outputs.zip_path }}
@@ -212,6 +223,7 @@ jobs:
           & .\scripts\smoke-test-portable.ps1 -ZipPath $env:ZIP_PATH -WaitSeconds 15
 
       - name: Upload build artifacts
+        if: steps.decide.outputs.should_build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: gameviewer-portable-${{ steps.build.outputs.actual_version }}
@@ -221,7 +233,7 @@ jobs:
             compat-report.md
 
       - name: Publish GitHub Release
-        if: ${{ !inputs.dry_run }}
+        if: steps.decide.outputs.should_build == 'true' && !inputs.dry_run
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -231,6 +243,7 @@ jobs:
           ZIP_NAME: ${{ steps.build.outputs.zip_name }}
           ZIP_SHA: ${{ steps.build.outputs.zip_sha256 }}
           INST_SHA: ${{ steps.download.outputs.installer_sha256 }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
         run: |
           $notes = @(
             "## Netease UU Remote (GameViewer) Portable ``$($env:TAG)``",
@@ -260,6 +273,10 @@ jobs:
           $global:LASTEXITCODE = 0
           $ErrorActionPreference = $prevEap
 
+          if ($exists -and $env:FORCE_REBUILD -ne "true") {
+            Write-Host "Release already exists; leaving published assets intact. Use force_rebuild to overwrite."
+            exit 0
+          }
           if ($exists) {
             & gh release upload $env:TAG $env:ZIP_PATH $sumPath --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
