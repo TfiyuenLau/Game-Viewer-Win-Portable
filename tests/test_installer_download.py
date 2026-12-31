@@ -118,11 +118,59 @@ class InstallerDownload(unittest.TestCase):
         self.assertIn("version changed", self.download("-ExpectedVersion", "4.50.2.7007", ok=False))
         self.assertEqual(self.server.paths, [])
 
-    def test_rollover_during_retry(self):
+    def resolve(self):
+        result = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(SCRIPT),
+             "-FeedUrl", self.server.url + "/feed"],
+            env=self.env, capture_output=True, timeout=20, check=True)
+        return json.loads(result.stdout.decode("utf-8").splitlines()[-1])
+
+    def test_selected_url_does_not_resolve_again(self):
+        selected = self.resolve()
+        self.server.rollover = True
+        result = self.download("-ResolvedUrl", selected["download_url"],
+                               "-ExpectedVersion", selected["version"])
+        self.assertEqual(self.server.feeds, 1)
+        self.assertEqual(result["download_url"], selected["download_url"])
+
+    def test_selected_url_refreshes_same_version(self):
+        selected = self.resolve()
+        self.server.truncations = 1
+        self.download("-ResolvedUrl", selected["download_url"], "-ExpectedVersion", VERSION)
+        self.assertEqual(self.server.feeds, 2)
+        self.assertEqual(len(set(self.server.paths)), 2)
+
+    def test_rollover_during_retry_keeps_selected_url(self):
+        selected = self.resolve()
         self.server.rollover = True
         self.server.truncations = 1
-        self.assertIn("version changed", self.download(ok=False))
-        self.assertEqual(len(self.server.paths), 1)
+        result = self.download("-ResolvedUrl", selected["download_url"], "-ExpectedVersion", VERSION)
+        self.assertEqual(self.server.feeds, 2)
+        self.assertEqual(len(self.server.paths), 2)
+        self.assertEqual(*self.server.paths)
+        self.assertEqual(result["download_url"], selected["download_url"])
+
+    def test_rollover_with_persistent_truncation_fails_closed(self):
+        selected = self.resolve()
+        self.server.rollover = True
+        self.server.truncations = 10
+        self.assertIn("exit code 18", self.download(
+            "-ResolvedUrl", selected["download_url"], "-ExpectedVersion", VERSION, ok=False))
+        self.assertEqual(len(self.server.paths), 3)
+        self.assertEqual(len(set(self.server.paths)), 1)
+
+    def test_resolved_url_wrong_version_rejected(self):
+        selected = self.resolve()
+        self.assertIn("version changed", self.download(
+            "-ResolvedUrl", selected["download_url"], "-ExpectedVersion", "4.53.0.8416", ok=False))
+        self.assertEqual(self.server.paths, [])
+        self.assertEqual(self.server.feeds, 1)
+
+    def test_manual_and_resolved_url_mutually_exclusive(self):
+        selected = self.resolve()
+        self.assertIn("mutually exclusive", self.download(
+            "-ResolvedUrl", selected["download_url"], "-OverrideUrl", selected["download_url"], ok=False))
+        self.assertEqual(self.server.paths, [])
 
     @unittest.skipUnless(os.name == "nt", "Authenticode is Windows-only")
     def test_unsigned_payload_rejected(self):
